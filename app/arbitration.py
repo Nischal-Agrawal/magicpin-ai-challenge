@@ -1,10 +1,10 @@
 """Evidence-Weighted Signal Arbitration (EWSA) Engine."""
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import List, Literal, Optional
 from app.evidence import EvidenceCard
 from app.storage import Storage
+
 
 @dataclass
 class ArbitrationDecision:
@@ -25,19 +25,36 @@ def calculate_ewsa_score(decision: ArbitrationDecision, evidence: EvidenceCard) 
     if decision.action_type in ("ACT", "REFRAME"):
         score += 3.0
     # 2. Evidence strength: count verified factual items
-    score += min(len(evidence.items) * 0.2, 2.0)
+    score += min(len(evidence.items) * 0.25, 2.5)
     # 3. Urgency from trigger
-    score += float(evidence.trigger_urgency or 1) * 0.5
-    # 4. Actionability: high if specific low-friction CTA
-    if decision.cta in ("binary_yes_no", "binary_confirm_cancel", "multi_choice_slot"):
+    score += float(evidence.trigger_urgency or 1) * 0.75
+    # 4. Merchant performance need / opportunity bonus
+    if evidence.verified is False:
+        score += 1.0
+    if evidence.ctr_30d is not None and evidence.peer_avg_ctr is not None and evidence.ctr_30d < evidence.peer_avg_ctr:
+        score += 0.6
+    if evidence.delta_calls_pct is not None and evidence.delta_calls_pct <= -0.20:
+        score += 0.6
+    # 5. Actionability: high if specific low-friction CTA
+    if decision.cta in ("binary_yes_no", "binary_confirm_cancel", "multi_choice_slot", "binary_choice"):
         score += 1.5
-    # 5. Customer relevance
+    # 6. Customer & Merchant relevance
     if evidence.customer_id and evidence.customer_name:
         score += 1.0
-    # 6. Merchant relevance
     if evidence.merchant_name:
         score += 1.0
     return round(score, 2)
+
+
+def _suppression_decision(strategy: str, rationale: str, action_type: Literal["SUPPRESS", "WAIT"] = "SUPPRESS") -> ArbitrationDecision:
+    return ArbitrationDecision(
+        action_type=action_type,
+        strategy=strategy,
+        rationale=rationale,
+        cta="none",
+        template_name="",
+        urgency_score=0.5 if action_type == "WAIT" else 0.0,
+    )
 
 
 def arbitrate(
@@ -49,7 +66,6 @@ def arbitrate(
     Arbitrates incoming signals using the Evidence Ledger.
     Decides whether to ACT, REFRAME, WAIT, or SUPPRESS.
     """
-    # Default to competition evaluation anchor timestamp if now_iso not provided
     now = now_iso or "2026-04-26T10:00:00Z"
 
     # 1. Expiration Check
@@ -58,81 +74,69 @@ def arbitrate(
         if sim_now > "2026-06-30" and "2026" in evidence.expires_at:
             sim_now = "2026-04-26T10:00:00Z"
         if sim_now > evidence.expires_at:
-            dec = ArbitrationDecision(
-                action_type="SUPPRESS",
-                strategy="expired_trigger",
-                rationale=f"Trigger {evidence.trigger_id} expired at {evidence.expires_at}",
-                cta="none",
-                template_name="",
+            return _suppression_decision(
+                "expired_trigger",
+                f"Trigger {evidence.trigger_id} expired at {evidence.expires_at}",
             )
-            dec.urgency_score = 0.0
-            return dec
 
     # 2. Suppression Check
     if evidence.suppression_key and storage.is_suppressed(evidence.suppression_key, now):
-        dec = ArbitrationDecision(
-            action_type="SUPPRESS",
-            strategy="suppression_key_active",
-            rationale=f"Suppression key '{evidence.suppression_key}' is active; deduplicating outreach",
-            cta="none",
-            template_name="",
+        return _suppression_decision(
+            "suppression_key_active",
+            f"Suppression key '{evidence.suppression_key}' is active; deduplicating outreach",
         )
-        dec.urgency_score = 0.0
-        return dec
 
     if storage.is_merchant_suppressed(evidence.merchant_id, now):
-        dec = ArbitrationDecision(
-            action_type="SUPPRESS",
-            strategy="merchant_suppressed",
-            rationale=f"Merchant {evidence.merchant_id} is in suppression cooldown due to prior opt-out",
-            cta="none",
-            template_name="",
+        return _suppression_decision(
+            "merchant_suppressed",
+            f"Merchant {evidence.merchant_id} is in suppression cooldown due to prior opt-out",
         )
-        dec.urgency_score = 0.0
-        return dec
 
     # 3. Customer Consent Gate
+    kind = evidence.trigger_kind.lower()
     if evidence.customer_id:
         if not evidence.customer_consent_valid:
-            dec = ArbitrationDecision(
-                action_type="SUPPRESS",
-                strategy="consent_missing",
-                rationale=f"Customer {evidence.customer_id} has not validly opted in to messaging",
-                cta="none",
-                template_name="",
+            return _suppression_decision(
+                "consent_missing",
+                f"Customer {evidence.customer_id} has not validly opted in to messaging",
             )
-            dec.urgency_score = 0.0
-            return dec
-        # Check consent scope
         c_scope = [s.lower() for s in evidence.customer_consent_scope]
-        kind = evidence.trigger_kind.lower()
-        if "recall" in kind and not any("recall" in s or "reminder" in s for s in c_scope):
-            dec = ArbitrationDecision(
-                action_type="SUPPRESS",
-                strategy="consent_scope_mismatch",
-                rationale="Recall trigger not permitted by customer consent scope",
-                cta="none",
-                template_name="",
+        if "recall" in kind and c_scope and not any(
+            k in s for s in c_scope for k in ("recall", "reminder", "all")
+        ):
+            return _suppression_decision(
+                "consent_scope_mismatch",
+                "Recall trigger not permitted by customer consent scope",
             )
-            dec.urgency_score = 0.0
-            return dec
 
     # 4. Domain & Signal Arbitration Logic
-    kind = evidence.trigger_kind.lower()
     owner = evidence.owner_name or evidence.merchant_name or "Partner"
     biz = evidence.merchant_name or "Business"
+    cat = (evidence.category_slug or "general").lower()
 
-    # IPL Match Reframe
+    # IPL Match Reframe vs Weeknight Push
     if "ipl" in kind:
-        dec = ArbitrationDecision(
-            action_type="REFRAME",
-            strategy="ipl_match_reframe_delivery",
-            rationale="Counter-intuitive data: Saturday IPL match shifts -12% dine-in covers. Reframing away from dine-in promo toward active delivery offer.",
-            cta="binary_yes_no",
-            template_name="restaurant_ipl_delivery_v1",
-            template_params=[owner, "IPL Match", "10 min"],
-            reframe_reason="Dine-in cover shift requires delivery-focused countermeasure",
-        )
+        is_weeknight = bool(evidence.trigger_payload.get("is_weeknight", False))
+        match = evidence.trigger_payload.get("match", "IPL match")
+        if is_weeknight:
+            dec = ArbitrationDecision(
+                action_type="ACT",
+                strategy="ipl_match_weeknight_dinein",
+                rationale="Weeknight IPL matches drive +18% dine-in covers per magicpin order data; recommending match-night dine-in combo push.",
+                cta="binary_yes_no",
+                template_name="restaurant_ipl_weeknight_v1",
+                template_params=[owner, match],
+            )
+        else:
+            dec = ArbitrationDecision(
+                action_type="REFRAME",
+                strategy="ipl_match_reframe_delivery",
+                rationale="Counter-intuitive data: Saturday/weekend IPL matches shift -12% dine-in covers toward home watching. Reframing away from dine-in promo toward active delivery offer.",
+                cta="binary_yes_no",
+                template_name="restaurant_ipl_delivery_v1",
+                template_params=[owner, match, "10 min"],
+                reframe_reason="Weekend dine-in cover shift (-12%) requires delivery-focused countermeasure",
+            )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
 
@@ -140,20 +144,16 @@ def arbitrate(
     if "festival" in kind:
         days_until = evidence.trigger_payload.get("days_until")
         fest = evidence.trigger_payload.get("festival", "the upcoming festival")
-        if days_until and days_until > 45:
-            dec = ArbitrationDecision(
+        if days_until is not None and days_until > 45:
+            return _suppression_decision(
+                "festival_premature_suppress",
+                f"Festival {fest} is {days_until} days away (> 45 days threshold) - premature to execute campaign now; suppressing to avoid merchant fatigue.",
                 action_type="WAIT",
-                strategy="festival_premature_suppress",
-                rationale=f"Festival {fest} is {days_until} days away (> 45 days threshold) - premature to execute campaign now; suppressing to avoid merchant fatigue.",
-                cta="none",
-                template_name="",
             )
-            dec.urgency_score = 0.5
-            return dec
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="festival_seasonal_prep",
-            rationale="Timely seasonal campaign recommendation leveraging active catalog offers.",
+            rationale="Timely seasonal campaign recommendation grounded in merchant performance and category seasonal beat.",
             cta="binary_yes_no",
             template_name="vera_festival_v1",
             template_params=[owner, fest],
@@ -179,7 +179,7 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="REFRAME",
             strategy="seasonal_perf_dip_reassurance",
-            rationale="Expected seasonal acquisition dip (post-resolution window); reassuring merchant and pivoting toward member retention and PT upselling rather than alarming diagnostic.",
+            rationale="Expected seasonal acquisition dip (post-resolution window); reassuring merchant and pivoting toward member retention instead of panic ad spend.",
             cta="binary_yes_no",
             template_name="gym_seasonal_reassurance_v1",
             template_params=[owner, "Seasonal update"],
@@ -191,14 +191,27 @@ def arbitrate(
     # Research Digest
     if "research" in kind or "digest" in kind:
         top_item = evidence.matched_digest_item or (evidence.digest_items[0] if evidence.digest_items else {})
-        source = top_item.get("source", "Peer Journal")
+        source = top_item.get("source", "Industry Digest")
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="research_digest_clinical",
-            rationale=f"External research digest with merchant-relevant anchor. Cited from {source} to maintain credibility with clinical peer tone.",
+            rationale=f"External research digest with merchant-relevant anchor. Cited from {source} to maintain credibility with category voice.",
             cta="binary_yes_no",
             template_name="vera_research_digest_v1",
-            template_params=[owner, top_item.get("title", "Clinical Update"), source],
+            template_params=[owner, top_item.get("title", "Industry Research Update"), source],
+        )
+        dec.urgency_score = calculate_ewsa_score(dec, evidence)
+        return dec
+
+    # Appointment Tomorrow
+    if "appointment" in kind:
+        dec = ArbitrationDecision(
+            action_type="ACT",
+            strategy="appointment_reminder",
+            rationale="Timely tomorrow-appointment check-in honoring customer communication preference and merchant identity.",
+            cta="binary_confirm_cancel" if evidence.customer_id else "binary_yes_no",
+            template_name="merchant_appointment_reminder_v1",
+            template_params=[evidence.customer_name or owner, biz],
         )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
@@ -208,24 +221,34 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="customer_recall_slots",
-            rationale="Customer-scoped recall; honoring preferred slot timing and language preferences with verified pricing.",
+            rationale="Customer-scoped recall; honoring preferred slot timing, language preference, and verified merchant services.",
             cta="multi_choice_slot" if evidence.customer_id else "binary_yes_no",
             template_name="merchant_recall_reminder_v1",
-            template_params=[evidence.customer_name or "Patient", evidence.merchant_name],
+            template_params=[evidence.customer_name or owner, biz],
         )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
 
-    # Chronic Refill Due (Pharmacy)
+    # Chronic Refill Due (Pharmacy vs Category-Appropriate Maintenance Check-in)
     if "chronic" in kind or "refill" in kind:
-        dec = ArbitrationDecision(
-            action_type="ACT",
-            strategy="pharmacy_chronic_refill",
-            rationale="Patient maintenance medication reminder; conservative neighborhood pharmacist tone without unverified claims.",
-            cta="binary_confirm_cancel" if evidence.customer_id else "binary_yes_no",
-            template_name="pharmacy_refill_reminder_v1",
-            template_params=[evidence.customer_name or "Customer", evidence.merchant_name],
-        )
+        if cat == "pharmacies" or evidence.trigger_payload.get("molecule_list"):
+            dec = ArbitrationDecision(
+                action_type="ACT",
+                strategy="pharmacy_chronic_refill",
+                rationale="Patient maintenance medication reminder; conservative neighborhood pharmacist tone grounded in molecule and refill timing.",
+                cta="binary_confirm_cancel" if evidence.customer_id else "binary_yes_no",
+                template_name="pharmacy_refill_reminder_v1",
+                template_params=[evidence.customer_name or owner, biz],
+            )
+        else:
+            dec = ArbitrationDecision(
+                action_type="ACT",
+                strategy="category_maintenance_followup",
+                rationale=f"Recurring care/maintenance follow-up adapted authentically for {cat} category and customer history.",
+                cta="binary_confirm_cancel" if evidence.customer_id else "binary_yes_no",
+                template_name="merchant_maintenance_followup_v1",
+                template_params=[evidence.customer_name or owner, biz],
+            )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
 
@@ -234,10 +257,10 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="REFRAME",
             strategy="perf_dip_diagnostic",
-            rationale="Reframing performance dip constructively with verifiable metrics and a low-friction fix rather than alarmism.",
+            rationale="Reframing performance dip constructively with verifiable merchant/peer metrics and a low-friction fix rather than alarmism.",
             cta="binary_yes_no",
             template_name="vera_perf_dip_v1",
-            template_params=[owner, "traffic update"],
+            template_params=[owner, "performance recovery"],
             reframe_reason="Constructive diagnostic path instead of panic",
         )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
@@ -248,7 +271,7 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="perf_spike_momentum",
-            rationale="Highlighting verified 7d/30d performance momentum to anchor next high-value marketing action.",
+            rationale="Highlighting verified 7d/30d performance momentum vs baseline/peers to anchor next high-value marketing action.",
             cta="binary_yes_no",
             template_name="vera_perf_spike_v1",
             template_params=[owner, "growth milestone"],
@@ -261,7 +284,7 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="milestone_celebration",
-            rationale="Acknowledging concrete operational milestone and capitalizing on merchant engagement.",
+            rationale="Acknowledging concrete operational milestone or customer growth metric and converting momentum into engagement.",
             cta="binary_yes_no",
             template_name="vera_milestone_v1",
             template_params=[owner, "milestone"],
@@ -274,8 +297,8 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="curious_ask_reciprocity",
-            rationale="Curiosity-driven engagement: asking one low-friction question with upfront reciprocity (generating marketing asset in 5 mins).",
-            cta="binary_yes_no",
+            rationale="Curiosity-driven engagement: asking one low-friction question with upfront reciprocity (ready-to-publish GBP/WhatsApp asset).",
+            cta="binary_choice",
             template_name="vera_curious_ask_v1",
             template_params=[owner, "popular service"],
         )
@@ -287,7 +310,7 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="dormancy_reactivation",
-            rationale="Gentle low-pressure check-in for dormant merchant to reactivate conversation channel.",
+            rationale="Gentle low-pressure check-in for dormant merchant grounded in verified 30d views and peer opportunity.",
             cta="binary_yes_no",
             template_name="vera_dormancy_v1",
             template_params=[owner],
@@ -300,10 +323,10 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="competitor_opened_gbp",
-            rationale="Competitive awareness hook; directing attention to Google Business Profile optimization without making fabricated claims.",
+            rationale="Competitive awareness hook grounded in locality and merchant profile strength without fabricated competitor claims.",
             cta="binary_yes_no",
             template_name="vera_competitor_defense_v1",
-            template_params=[owner, evidence.locality or "your area"],
+            template_params=[owner, evidence.locality or evidence.city or "your area"],
         )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
@@ -313,7 +336,7 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="regulatory_compliance_alert",
-            rationale="Actionable regulatory update highlighting statutory requirements and deadline.",
+            rationale="Actionable regulatory update highlighting statutory requirements, source circular, and deadline.",
             cta="binary_yes_no",
             template_name="vera_compliance_alert_v1",
             template_params=[owner, "Regulatory update"],
@@ -385,10 +408,10 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="trial_followup_nudge",
-            rationale="Customer trial conversion follow-up; prompt next step to lock in membership or program enrollment.",
+            rationale="Customer trial conversion follow-up; prompt next step grounded in customer history and category fit.",
             cta="binary_confirm_cancel" if evidence.customer_id else "binary_yes_no",
             template_name="merchant_trial_followup_v1",
-            template_params=[evidence.customer_name or "Parent", evidence.merchant_name],
+            template_params=[evidence.customer_name or owner, biz],
         )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
@@ -415,7 +438,7 @@ def arbitrate(
             rationale="High-value wedding package lead nurturing with priority booking window.",
             cta="multi_choice_slot" if evidence.customer_id else "binary_yes_no",
             template_name="merchant_bridal_followup_v1",
-            template_params=[evidence.customer_name or "Client", evidence.merchant_name],
+            template_params=[evidence.customer_name or owner, biz],
         )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
@@ -425,7 +448,7 @@ def arbitrate(
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="renewal_due_retention",
-            rationale="Proactive subscription renewal reminder highlighting continuous profile optimization and patient recall automation.",
+            rationale="Proactive subscription renewal reminder highlighting continuous profile optimization and customer ROI.",
             cta="binary_yes_no",
             template_name="vera_renewal_v1",
             template_params=[owner, biz],
@@ -433,15 +456,15 @@ def arbitrate(
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
 
-    # Winback / Lapsed Customer
+    # Winback / Lapsed Customer or Merchant
     if "winback" in kind or "lapsed" in kind:
         dec = ArbitrationDecision(
             action_type="ACT",
             strategy="customer_winback_retention",
-            rationale="Relationship retention nudge offering preferred slots and verified merchant service.",
+            rationale=f"Category-aligned retention nudge for {cat} honoring customer relationship history and verified service context.",
             cta="multi_choice_slot" if evidence.customer_id else "binary_yes_no",
-            template_name="merchant_winback_v1",
-            template_params=[evidence.customer_name or "Customer", evidence.merchant_name],
+            template_name="merchant_winback_v1" if evidence.customer_id else "vera_winback_v1",
+            template_params=[evidence.customer_name or owner, biz],
         )
         dec.urgency_score = calculate_ewsa_score(dec, evidence)
         return dec
@@ -450,7 +473,7 @@ def arbitrate(
     dec = ArbitrationDecision(
         action_type="ACT",
         strategy="context_grounded_nudge",
-        rationale=f"Context-driven outreach for trigger '{evidence.trigger_kind}' grounded in merchant state and category guidelines.",
+        rationale=f"Context-driven outreach for trigger '{evidence.trigger_kind}' grounded in merchant performance and category guidelines.",
         cta="binary_yes_no",
         template_name="vera_generic_v1",
         template_params=[owner],

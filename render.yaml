@@ -7,21 +7,23 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn bot:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /v1/healthz
-    autoDeploy: false
+    autoDeploy: true
     envVars:
       - key: PORT
         value: 8080
       - key: TEAM_NAME
-        value: Team Antigravity
+        value: Nischal Agrawal
       - key: TEAM_MEMBERS
-        value: Autonomous Engineer
+        value: Nischal Agrawal
       - key: MODEL_NAME
-        value: ewsa-grounded-composer
+        value: hybrid-ewsa-gpt-4o-mini
       - key: APPROACH_DESC
-        value: Evidence-Weighted Signal Arbitration (EWSA) with deterministic grounding validator
+        value: Hybrid EWSA Architecture with Multi-Factor Signal Arbitration, Provenance-Grounded Drafts, Parallel LLM Copywriter, and Numeric/Taboo/URL Hallucination Gate
       - key: CONTACT_EMAIL
-        value: team-antigravity@example.com
+        value: nishchal.agrawal.ug23@nsut.ac.in
       - key: BOT_VERSION
-        value: 1.0.0
+        value: 2.0.0
+      - key: OPENAI_API_KEY
+        sync: false
       - key: OPENROUTER_API_KEY
         sync: false

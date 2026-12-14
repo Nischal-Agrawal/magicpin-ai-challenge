@@ -10,7 +10,9 @@ sys.path.insert(0, str(ROOT))
 from app.arbitration import arbitrate
 from app.composer import MessageComposer
 from app.evidence import extract_evidence
+from app.llm import LLMClient
 from app.storage import Storage
+
 
 def main():
     root = Path(__file__).resolve().parent.parent
@@ -24,7 +26,8 @@ def main():
     with open(test_pairs_file, "r", encoding="utf-8") as f:
         test_pairs = json.load(f)["pairs"]
 
-    composer = MessageComposer()
+    # Use deterministic grounded drafts for canonical reproducible submission.jsonl
+    composer = MessageComposer(llm_client=LLMClient(enable_llm=False))
     storage = Storage(db_path=":memory:")
 
     categories = {}
@@ -60,18 +63,26 @@ def main():
 
         evidence = extract_evidence(category_data, merchant_data, trigger_data, customer_data)
         decision = arbitrate(evidence, storage)
-
-        body, template_params, cta = composer.compose_proactive(evidence, decision)
         send_as = "merchant_on_behalf" if (c_id or trigger_data.get("scope") == "customer") else "vera"
+
+        if decision.action_type in ("SUPPRESS", "WAIT"):
+            body = ""
+            template_params = []
+            cta = "none"
+            template_name = decision.strategy
+        else:
+            body, template_params, cta = composer.compose_proactive(evidence, decision)
+            template_name = decision.template_name or "vera_generic_v1"
 
         entry = {
             "test_id": test_id,
+            "action": decision.action_type.lower(),
             "conversation_id": f"conv_{m_id}_{t_id}",
             "merchant_id": m_id,
             "customer_id": c_id,
             "send_as": send_as,
             "trigger_id": t_id,
-            "template_name": decision.template_name or "vera_generic_v1",
+            "template_name": template_name,
             "template_params": template_params,
             "body": body,
             "cta": cta,
@@ -84,6 +95,7 @@ def main():
         f.write("\n".join(lines) + "\n")
 
     print(f"Successfully generated {len(lines)} lines in {submission_file}")
+
 
 if __name__ == "__main__":
     main()

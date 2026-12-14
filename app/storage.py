@@ -318,6 +318,22 @@ class Storage:
                 ).fetchone()
                 return row["auto_reply_count"] if row else 1
 
+    def reset_merchant_auto_reply(self, merchant_id: str) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with _db_lock:
+            conn = get_db(self.db_path)
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO merchant_state (merchant_id, auto_reply_count, last_interaction)
+                    VALUES (?, 0, ?)
+                    ON CONFLICT(merchant_id) DO UPDATE SET
+                    auto_reply_count = 0,
+                    last_interaction = excluded.last_interaction
+                    """,
+                    (merchant_id, now_iso),
+                )
+
     def wipe_all(self) -> None:
         with _db_lock:
             conn = get_db(self.db_path)

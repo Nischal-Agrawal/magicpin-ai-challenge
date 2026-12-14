@@ -1,8 +1,8 @@
 """Conversation state machine and turn management."""
 
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from app.storage import Storage
+
 
 class ConversationManager:
     def __init__(self, storage: Storage):
@@ -61,6 +61,8 @@ class ConversationManager:
                 self.storage.suppress_merchant(merchant_id, 2592000, "hostile_opt_out")
             return 0, 0
 
-        # Normal engagement
+        # Normal human engagement resets both conversation and merchant auto-reply counters
         self.storage.update_conversation(conversation_id, auto_reply_count=0, state="ENGAGED")
+        if merchant_id:
+            self.storage.reset_merchant_auto_reply(merchant_id)
         return 0, 0

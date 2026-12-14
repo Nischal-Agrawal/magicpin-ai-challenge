@@ -3,16 +3,16 @@
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from typing import List, Optional, Tuple
+from fastapi import FastAPI, status
 from fastapi.responses import JSONResponse
 
-from app.arbitration import arbitrate
+from app.arbitration import ArbitrationDecision, arbitrate
 from app.composer import MessageComposer
 from app.config import settings
 from app.context_store import ContextStore
 from app.conversation import ConversationManager
-from app.evidence import extract_evidence
+from app.evidence import EvidenceCard, extract_evidence
 from app.models import (
     ActionItem,
     ContextPushRequest,
@@ -28,6 +28,18 @@ from app.policies import detect_auto_reply, detect_hostile_or_optout
 from app.storage import Storage
 
 START_TIME = time.time()
+
+
+def _make_conversation_id(merch_id: str, trg: dict, evidence: EvidenceCard) -> str:
+    short_m = "_".join(merch_id.split("_")[:2]) if "_" in merch_id else merch_id[:12]
+    kind_tok = (evidence.trigger_kind or "nudge").split("_")[0][:10]
+    if evidence.customer_id:
+        short_c = "_".join(evidence.customer_id.split("_")[:2])
+        target = f"{short_c}_{kind_tok}"
+    else:
+        target = f"{short_m}_{kind_tok}"
+    return f"conv_{target}_{uuid.uuid4().hex[:6]}"
+
 
 def create_app(db_path: Optional[str] = None) -> FastAPI:
     app = FastAPI(title="Vera Merchant AI", version=settings.version)
@@ -85,11 +97,10 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
 
     @app.post("/v1/tick", response_model=TickResponse)
     async def tick(body: TickRequest):
-        actions: List[ActionItem] = []
-        # Cap actions at 20 per official constraint
-        triggers_to_process = body.available_triggers[:20]
+        # 1. Gather and arbitrate all available triggers first (true EWSA ranking)
+        candidates: List[Tuple[float, str, dict, EvidenceCard, ArbitrationDecision]] = []
 
-        for trg_id in triggers_to_process:
+        for trg_id in body.available_triggers:
             trg = context_store.get("trigger", trg_id)
             if not trg:
                 continue
@@ -108,34 +119,67 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             cust_id = trg.get("customer_id")
             customer = context_store.get("customer", cust_id) if cust_id else None
 
-            # Build EvidenceCard
-            evidence = extract_evidence(category, merchant, trg, customer)
-
-            # Arbitration
+            evidence = extract_evidence(category, merchant, trg, customer, now_iso=body.now)
             decision = arbitrate(evidence, storage, now_iso=body.now)
             if decision.action_type in ("SUPPRESS", "WAIT"):
                 continue
 
-            # Generate fresh, unique conversation_id for tick initiation
-            conv_id = f"conv_{merch_id}_{trg_id}_{uuid.uuid4().hex[:6]}"
+            candidates.append((decision.urgency_score, trg_id, trg, evidence, decision))
+
+        # 2. Sort highest EWSA score first, apply per-merchant / per-customer deduplication, cap at 20
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        selected: List[Tuple[str, dict, EvidenceCard, ArbitrationDecision]] = []
+        seen_merchant_outreach: set[str] = set()
+        seen_customer_outreach: set[str] = set()
+        seen_supp_keys: set[str] = set()
+
+        for _, trg_id, trg, ev, dec in candidates:
+            supp_key = trg.get("suppression_key") or f"{ev.trigger_kind}:{ev.merchant_id}"
+            if supp_key in seen_supp_keys:
+                continue
+
+            if ev.customer_id:
+                if ev.customer_id in seen_customer_outreach:
+                    continue
+                seen_customer_outreach.add(ev.customer_id)
+            else:
+                # Avoid spamming the same merchant with multiple merchant-facing nudges in one tick,
+                # unless it is an urgent safety/compliance alert (urgency >= 4).
+                if ev.merchant_id in seen_merchant_outreach and (ev.trigger_urgency or 1) < 4:
+                    continue
+                seen_merchant_outreach.add(ev.merchant_id)
+
+            seen_supp_keys.add(supp_key)
+            selected.append((trg_id, trg, ev, dec))
+            if len(selected) >= 20:
+                break
+
+        if not selected:
+            return TickResponse(actions=[])
+
+        # 3. Compose all selected actions concurrently within strict tick SLA budget
+        composed = composer.compose_proactive_batch([(ev, dec) for _, _, ev, dec in selected])
+
+        actions: List[ActionItem] = []
+        for (trg_id, trg, ev, dec), (body_text, template_params, cta) in zip(selected, composed):
+            merch_id = ev.merchant_id
+            cust_id = ev.customer_id
+            conv_id = _make_conversation_id(merch_id, trg, ev)
             conversation_manager.get_or_create(conv_id, merch_id, cust_id, trg_id)
 
-            body_text, template_params, cta = composer.compose_proactive(evidence, decision)
             send_as = "merchant_on_behalf" if (cust_id or trg.get("scope") == "customer") else "vera"
 
-            # Record outbound message
             conversation_manager.record_turn(
                 conversation_id=conv_id,
                 from_role=send_as,
                 message=body_text,
                 action="send",
-                rationale=decision.rationale,
+                rationale=dec.rationale,
                 cta=cta,
                 timestamp=body.now,
             )
 
-            # Mark suppression key active
-            supp_key = trg.get("suppression_key") or f"{evidence.trigger_kind}:{merch_id}"
+            supp_key = trg.get("suppression_key") or f"{ev.trigger_kind}:{merch_id}"
             storage.add_suppression(supp_key, trg.get("scope", "merchant"), merch_id, trg.get("expires_at"))
 
             actions.append(
@@ -145,12 +189,12 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                     customer_id=cust_id,
                     send_as=send_as,
                     trigger_id=trg_id,
-                    template_name=decision.template_name,
+                    template_name=dec.template_name,
                     template_params=template_params,
                     body=body_text,
                     cta=cta,
                     suppression_key=supp_key,
-                    rationale=decision.rationale,
+                    rationale=dec.rationale,
                 )
             )
 
@@ -173,13 +217,17 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
 
         # Contexts for composition
         merchant = context_store.get("merchant", merch_id) if merch_id else None
-        cat_slug = merchant.get("category_slug") if merchant else None
+        trigger = context_store.get("trigger", trg_id) if trg_id else None
+        cat_slug = (
+            (merchant.get("category_slug") if merchant else None)
+            or (trigger.get("payload", {}).get("category") if trigger else None)
+        )
         category = context_store.get("category", cat_slug) if cat_slug else None
         customer = context_store.get("customer", cust_id) if cust_id else None
-        trigger = context_store.get("trigger", trg_id) if trg_id else None
 
-        evidence = extract_evidence(category, merchant, trigger, customer)
+        evidence = extract_evidence(category, merchant, trigger, customer, now_iso=body.received_at)
         past_msgs = storage.get_conversation_messages(body.conversation_id)
+        past_bodies = conversation_manager.get_past_bodies(body.conversation_id)
 
         # Record inbound message
         conversation_manager.record_turn(
@@ -195,13 +243,15 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             evidence=evidence,
             past_messages=past_msgs,
             consecutive_auto_replies=max_auto,
+            from_role=body.from_role,
+            past_bodies=past_bodies,
         )
 
-        # Record outbound response
+        outbound_role = "merchant_on_behalf" if (cust_id or (body.from_role or "").lower() == "customer") else "vera"
         if reply_body or action != "send":
             conversation_manager.record_turn(
                 conversation_id=body.conversation_id,
-                from_role="vera",
+                from_role=outbound_role,
                 message=reply_body or f"[{action}]",
                 action=action,
                 rationale=rationale,
@@ -223,5 +273,6 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         return TeardownResponse(status="wiped", contexts_cleared=cleared)
 
     return app
+
 
 app = create_app()
